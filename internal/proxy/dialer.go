@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ type Dialer struct {
 	mu            sync.Mutex
 	bindInterface string
 	bindIndex     int
+	dnsUpstreams  []string
 }
 
 // New 创建出站服务；param 无；返回尚未设置物理网卡的拨号器，TUN 启动前必须配置网卡。
@@ -75,7 +77,7 @@ func (d *Dialer) newNetDialer() *net.Dialer {
 // param 无；返回底层拨号器，回环目标保留系统回环路由。
 func (d *Dialer) socketDialer() *net.Dialer {
 	idx := d.currentBindIndex()
-	nd := &net.Dialer{Timeout: 10 * time.Second}
+	nd := &net.Dialer{Timeout: outboundDialTimeout}
 	if idx <= 0 {
 		return nd
 	}
@@ -91,7 +93,7 @@ func (d *Dialer) socketDialer() *net.Dialer {
 		var ctrlErr error
 		if err := c.Control(func(fd uintptr) {
 			level, option := unix.IPPROTO_IP, ipBoundIf
-			if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() && !ip.Is4In6() {
 				level, option = unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF
 			}
 			if err := unix.SetsockoptInt(int(fd), level, option, idx); err != nil {
@@ -125,10 +127,9 @@ func (d *Dialer) BoundNetDialer() *net.Dialer {
 }
 
 // DialUDP 建立绑定到物理网卡的 UDP 连接
-// param ctx/addr 为期限及目标域名或地址；返回 UDP socket，解析或建连失败返回错误。
-func (d *Dialer) DialUDP(ctx context.Context, addr string) (*net.UDPConn, error) {
-	nd := d.newNetDialer()
-	conn, err := nd.DialContext(ctx, "udp", addr)
+// param ctx/addr/resolved 为期限、目标和已解析地址；返回 UDP socket，失败返回错误。
+func (d *Dialer) DialUDP(ctx context.Context, addr string, resolved ...netip.Addr) (*net.UDPConn, error) {
+	conn, err := d.dialDirect(ctx, "udp", addr, resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -141,13 +142,13 @@ func (d *Dialer) DialUDP(ctx context.Context, addr string) (*net.UDPConn, error)
 }
 
 // Dial 按动作建立到 target 的连接。target 可以是域名或 IP:Port。
-// param ctx/action/profile/target 为期限、动作、配置和目标；返回连接，代理失效或阻断时返回错误。
-func (d *Dialer) Dial(ctx context.Context, action config.RuleAction, profile *config.Profile, target string) (net.Conn, error) {
+// param ctx/action/profile/target/resolved 为期限、动作、配置、目标和直连候选；代理保留原始域名，失败返回错误。
+func (d *Dialer) Dial(ctx context.Context, action config.RuleAction, profile *config.Profile, target string, resolved ...netip.Addr) (net.Conn, error) {
 	switch action.Type {
 	case config.ActionBlock:
 		return nil, ErrBlocked
 	case config.ActionDirect:
-		return d.dialDirect(ctx, target)
+		return d.dialDirect(ctx, "tcp", target, resolved)
 	case config.ActionProxy:
 		server, ok := profile.ServerByID(action.ProxyID)
 		if !ok {
@@ -161,14 +162,41 @@ func (d *Dialer) Dial(ctx context.Context, action config.RuleAction, profile *co
 		}
 		return d.dialViaChain(ctx, chain, profile, target)
 	default:
-		return d.dialDirect(ctx, target)
+		return d.dialDirect(ctx, "tcp", target, resolved)
 	}
 }
 
-// dialDirect 通过物理网卡及独立 DNS 建立直连。
-// param ctx/target 为期限和目标；返回 socket 或解析、网络错误。
-func (d *Dialer) dialDirect(ctx context.Context, target string) (net.Conn, error) {
-	return d.newNetDialer().DialContext(ctx, "tcp", target)
+// outboundDialTimeout 限制一次出站拨号的总等待，包括地址候选切换。
+const outboundDialTimeout = 10 * time.Second
+
+// dialDirect 通过物理网卡直连，规则已解析的地址优先复用。
+// param ctx/network/target/resolved 为期限、协议及目标；返回连接或解析、拨号错误。
+func (d *Dialer) dialDirect(ctx context.Context, network, target string, resolved []netip.Addr) (net.Conn, error) {
+	if len(resolved) == 0 {
+		return d.newNetDialer().DialContext(ctx, network, target)
+	}
+	_, port, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, outboundDialTimeout)
+	defer cancel()
+	deadline, _ := dialCtx.Deadline()
+	nd := d.socketDialer()
+	var lastErr error
+	for i, addr := range resolved {
+		if err := dialCtx.Err(); err != nil {
+			return nil, err
+		}
+		// 多个地址共享总期限，首个地址超时时仍给其余地址留出尝试时间。
+		nd.Timeout = time.Until(deadline) / time.Duration(len(resolved)-i)
+		conn, err := nd.DialContext(dialCtx, network, net.JoinHostPort(addr.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // dialViaServer 建立单代理连接并限制握手耗时。

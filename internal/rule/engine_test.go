@@ -130,3 +130,38 @@ func TestEvaluateFallsBackToDirect(t *testing.T) {
 		t.Fatalf("无规则时应默认直连，实际: %+v", got)
 	}
 }
+
+// TestApplicationNamesDoNotMatchSubstrings 验证进程名必须按完整模式匹配，不能把 go 规则应用到 Google Chrome。
+func TestApplicationNamesDoNotMatchSubstrings(t *testing.T) {
+	if matchApplications([]string{"go"}, Context{ProcessName: "Google Chrome", ProcessPath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}) {
+		t.Fatal("go 不应命中 Google Chrome")
+	}
+	if !matchApplications([]string{"Cursor"}, Context{ProcessName: "Cursor Helper", ProcessPath: "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper"}) {
+		t.Fatal("应从所属 app 识别 Cursor 子进程")
+	}
+	if !matchApplications([]string{"Google*"}, Context{ProcessName: "Google Chrome"}) {
+		t.Fatal("应保留显式通配符")
+	}
+}
+
+// TestIPWildcardAndLazyLookup 验证纯 IP 通配符及 Fake-IP 域名连接的 CIDR 规则按顺序生效。
+func TestIPWildcardAndLazyLookup(t *testing.T) {
+	if !matchTargets([]string{"192.168.*.*"}, Context{IP: netip.MustParseAddr("192.168.1.3")}) {
+		t.Fatal("IP 通配符应匹配")
+	}
+	p := &config.Profile{Rules: []config.Rule{
+		{Enabled: true, Name: "LAN", Targets: []string{"10.0.0.0/8"}, Action: config.RuleAction{Type: config.ActionDirect}},
+		{Enabled: true, Name: "Domain", Targets: []string{"*.example.com"}, Action: config.RuleAction{Type: config.ActionProxy, ProxyID: 100}},
+	}}
+	calls := 0
+	m, err := New(p).EvaluateWithIPLookup(Context{Host: "api.example.com", Port: 443}, func() ([]netip.Addr, error) { calls++; return []netip.Addr{netip.MustParseAddr("10.1.2.3")}, nil })
+	if err != nil || m.Rule.Name != "LAN" || calls != 1 {
+		t.Fatalf("CIDR 优先级错误: %+v %v", m, err)
+	}
+	p.Rules = p.Rules[1:]
+	calls = 0
+	m, err = New(p).EvaluateWithIPLookup(Context{Host: "api.example.com", Port: 443}, func() ([]netip.Addr, error) { calls++; return nil, nil })
+	if err != nil || m.Rule.Name != "Domain" || calls != 0 {
+		t.Fatal("纯域名匹配不应额外解析")
+	}
+}

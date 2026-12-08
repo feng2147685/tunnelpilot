@@ -127,7 +127,7 @@ button.ghost{background:transparent;border:1px solid var(--border);color:var(--m
         <table id="ruleTable">
           <thead><tr>
             <th>启用</th><th>名称</th><th>应用程序</th><th>目标主机</th>
-            <th>端口</th><th>动作</th><th></th>
+            <th>端口</th><th>动作</th><th>IP 条件仅匹配原地址</th><th></th>
           </tr></thead>
           <tbody></tbody>
         </table>
@@ -142,6 +142,7 @@ button.ghost{background:transparent;border:1px solid var(--border);color:var(--m
       <p style="color:var(--muted);font-size:12px;margin-bottom:0">
         应用程序填进程名或 Bundle ID；目标主机支持通配符 <code>*.openai.com</code>、
         IP 与 CIDR；多个值用分号分隔。留空表示匹配全部。
+        直连规则勾选后，域名仍可匹配域名条件，IP 条件不会为域名额外发起解析。此设置仅保存在 TunnelPilot 配置中。
       </p>
     </div>
   </section>
@@ -169,6 +170,7 @@ button.ghost{background:transparent;border:1px solid var(--border);color:var(--m
         <div class="field"><label>虚拟网卡名称</label><input id="cfgTun" placeholder="utun10"></div>
         <div class="field"><label>Fake-IP 网段</label><input id="cfgFake" placeholder="198.18.0.0/15"></div>
         <div class="field"><label>管理端口</label><input id="cfgPort" type="number" placeholder="9090"></div>
+        <div class="field"><label for="cfgDNS">独立 DNS（下次开启接管时生效）</label><input id="cfgDNS" placeholder="最多两个 IP，用逗号分隔，留空使用内置 DNS"></div>
       </div>
       <button class="act" onclick="saveProfile()">保存配置</button>
     </div>
@@ -280,9 +282,10 @@ async function loadConnections(){
   renderConns();
 }
 
+/** 渲染规则动作，只有直连允许编辑仅匹配原始 IP 的设置。 */
 function actionCell(a){
   const types=[['Direct','直连'],['Proxy','代理'],['Block','阻断'],['Chain','代理链']];
-  let s1=`<select class="actType">${types.map(([v,l])=>
+  let s1=`<select class="actType" onchange="this.closest('tr').querySelector('.literalIPOnly').disabled=this.value!=='Direct'">${types.map(([v,l])=>
     `<option value="${v}" ${a.type===v?'selected':''}>${l}</option>`).join('')}</select>`;
   let s2=`<select class="actTarget"><option value="0">—</option>`;
   (profile.proxy_servers||[]).forEach(p=>{
@@ -297,6 +300,7 @@ function actionCell(a){
   return s1+' '+s2;
 }
 
+/** 渲染分流规则，直连规则可以限制 IP 条件只匹配原始连接地址。 */
 function renderRules(){
   const tb = document.querySelector('#ruleTable tbody');
   tb.innerHTML = profile.rules.map((r,i)=>`<tr data-i="${i}">
@@ -306,6 +310,7 @@ function renderRules(){
     <td><input value="${esc((r.targets||[]).join('; '))}" oninput="profile.rules[${i}].targets=this.value.split(/[;,]/).map(s=>s.trim()).filter(Boolean)"></td>
     <td><input style="width:110px" value="${esc((r.ports||[]).join(', '))}" oninput="profile.rules[${i}].ports=this.value.split(/[;,]/).map(s=>s.trim()).filter(Boolean)"></td>
     <td>${actionCell(r.action)}</td>
+    <td><input class="literalIPOnly" type="checkbox" aria-label="直连规则的 IP 条件仅匹配原地址" ${r.literal_ip_only?'checked':''} ${r.action.type==='Direct'?'':'disabled'} onchange="profile.rules[${i}].literal_ip_only=this.checked"></td>
     <td><button class="act ghost" onclick="delRule(${i})">删除</button></td>
   </tr>`).join('');
 }
@@ -340,19 +345,24 @@ function collectRules(){
   });
 }
 
+/** 加载配置，并将独立 DNS 地址回显在运行参数中。 */
 async function loadProfile(){
   profile = await fetch('/api/profile').then(x=>x.json());
   renderRules(); renderProxies();
   document.getElementById('cfgTun').value = profile.tun_name||'';
   document.getElementById('cfgFake').value = profile.fakeip_prefix||'';
   document.getElementById('cfgPort').value = profile.listen_port||9090;
+  document.getElementById('cfgDNS').value = (profile.options?.dns_upstreams||[]).join(', ');
 }
 
+/** 保存规则和运行参数，配置校验失败时显示服务端错误。 */
 async function saveProfile(){
   collectRules();
   profile.tun_name = document.getElementById('cfgTun').value;
   profile.fakeip_prefix = document.getElementById('cfgFake').value;
   profile.listen_port = +document.getElementById('cfgPort').value;
+  profile.options ||= {};
+  profile.options.dns_upstreams = document.getElementById('cfgDNS').value.split(/[,;，；]/).map(s=>s.trim()).filter(Boolean);
   const r = await fetch('/api/profile',{method:'PUT',headers:{'Content-Type':'application/json'},
     body:JSON.stringify(profile)}).then(x=>x.json());
   alert(r.error?'保存失败: '+r.error:'配置已保存');

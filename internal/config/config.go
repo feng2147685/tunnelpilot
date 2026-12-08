@@ -54,20 +54,26 @@ type RuleAction struct {
 	ChainID int    `json:"chain_id,omitempty"`
 }
 
+// Rule 定义按进程、目标和端口匹配的分流规则。
 type Rule struct {
-	Enabled      bool       `json:"enabled"`
-	Name         string     `json:"name"`
-	Applications []string   `json:"applications,omitempty"`
-	Targets      []string   `json:"targets,omitempty"`
-	Ports        []string   `json:"ports,omitempty"`
-	Action       RuleAction `json:"action"`
+	Enabled      bool     `json:"enabled"`
+	Name         string   `json:"name"`
+	Applications []string `json:"applications,omitempty"`
+	Targets      []string `json:"targets,omitempty"`
+	Ports        []string `json:"ports,omitempty"`
+	// 仅直连规则使用。IP 条件只检查连接原目标，域名条件照常匹配。
+	LiteralIPOnly bool       `json:"literal_ip_only,omitempty"`
+	Action        RuleAction `json:"action"`
 }
 
+// Options 保存配置的名称解析与连接处理选项。
 type Options struct {
 	ResolveHostnameThroughProxy bool     `json:"resolve_through_proxy"`
 	HandleDirectConnections     bool     `json:"handle_direct_connections"`
 	LoopDetection               bool     `json:"loop_detection"`
 	DNSExclusionList            []string `json:"dns_exclusion_list"`
+	// 独立 DNS 上游，空列表沿用内置公共 DNS。
+	DNSUpstreams []string `json:"dns_upstreams,omitempty"`
 }
 
 type Profile struct {
@@ -81,6 +87,7 @@ type Profile struct {
 	FakeIPPrefix string        `json:"fakeip_prefix"`
 }
 
+// DefaultProfile 返回可直接使用的本地代理和分流初始配置。
 func DefaultProfile() *Profile {
 	return &Profile{
 		Name: "默认配置",
@@ -89,7 +96,7 @@ func DefaultProfile() *Profile {
 		},
 		ProxyChains: []ProxyChain{},
 		Rules: []Rule{
-			{Enabled: true, Name: "Localhost", Targets: []string{"localhost", "127.0.0.1", "::1", "192.168.*.*", "10.*.*.*"}, Action: RuleAction{Type: ActionDirect}},
+			{Enabled: true, Name: "Localhost", Targets: []string{"localhost", "127.0.0.1", "::1", "192.168.*.*", "10.*.*.*"}, LiteralIPOnly: true, Action: RuleAction{Type: ActionDirect}},
 			{Enabled: true, Name: "Default", Action: RuleAction{Type: ActionDirect}},
 		},
 		Options: Options{
@@ -102,6 +109,35 @@ func DefaultProfile() *Profile {
 		TUNName:      "utun10",
 		FakeIPPrefix: "198.18.0.0/15",
 	}
+}
+
+// DNSUpstreamAddresses 校验独立 DNS 地址并补齐默认端口，拒绝可能被导回 Fake-IP 的地址。
+// @param prefix 当前接管使用的 Fake-IP 网段。
+// @return 规范化地址列表。旧配置返回空列表以沿用内置上游，配置无效时返回错误。
+func (p *Profile) DNSUpstreamAddresses(prefix netip.Prefix) ([]string, error) {
+	// 限制串行切换的总等待时间，并保留一主一备。
+	if len(p.Options.DNSUpstreams) > 2 {
+		return nil, fmt.Errorf("独立 DNS 最多配置两个上游")
+	}
+	var servers []string
+	for i, value := range p.Options.DNSUpstreams {
+		value = strings.TrimSpace(value)
+		endpoint, err := netip.ParseAddrPort(value)
+		if err != nil {
+			if ip, ipErr := netip.ParseAddr(value); ipErr == nil {
+				endpoint = netip.AddrPortFrom(ip, 53)
+			}
+		}
+		ip := endpoint.Addr().Unmap()
+		if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() || endpoint.Port() == 0 || prefix.Contains(ip) {
+			return nil, fmt.Errorf("独立 DNS 第 %d 项需要可路由且不属于 Fake-IP 网段的 IP 地址", i+1)
+		}
+		address := netip.AddrPortFrom(ip, endpoint.Port()).String()
+		if len(servers) == 0 || servers[0] != address {
+			servers = append(servers, address)
+		}
+	}
+	return servers, nil
 }
 
 // FakeIPPrefixValue 读取 IPv4 Fake-IP 网段，供地址池与 TUN 共用。

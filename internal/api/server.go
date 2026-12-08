@@ -198,6 +198,8 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+// handleProfile 读取或保存分流配置，并在发布前校验独立 DNS 地址。
+// @param w/r 为 HTTP 响应和请求，无效配置返回 400。
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -210,6 +212,10 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 		var p config.Profile
 		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
 			writeError(w, http.StatusBadRequest, "配置解析失败: "+err.Error())
+			return
+		}
+		if _, err := p.DNSUpstreamAddresses(p.FakeIPPrefixValue()); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		s.mu.Lock()

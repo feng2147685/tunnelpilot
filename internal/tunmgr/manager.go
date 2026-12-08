@@ -14,7 +14,6 @@ import (
 	"github.com/sagernet/sing/common/control"
 
 	"tunnelpilot/internal/config"
-	"tunnelpilot/internal/fakeip"
 	"tunnelpilot/internal/logx"
 	"tunnelpilot/internal/netfix"
 	"tunnelpilot/internal/proxy"
@@ -109,6 +108,9 @@ func (m *Manager) Start() (startErr error) {
 	}
 	profile := m.profile()
 	prefix := profile.FakeIPPrefixValue()
+	if err := m.configureDNS(profile, prefix); err != nil {
+		return err
+	}
 
 	interfaceFinder := control.NewDefaultInterfaceFinder()
 	if err := interfaceFinder.Update(); err != nil {
@@ -170,14 +172,36 @@ func (m *Manager) Start() (startErr error) {
 
 	for _, s := range profile.ProxyServers {
 		if addr, err := netip.ParseAddr(s.Address); err == nil && !addr.IsLoopback() {
-			options.Inet4RouteExcludeAddress = append(options.Inet4RouteExcludeAddress, netip.PrefixFrom(addr, addr.BitLen()))
+			options.Inet4RouteExcludeAddress = appendExclude(options.Inet4RouteExcludeAddress, addr)
 			continue
 		}
 		if ips, err := net.LookupIP(s.Address); err == nil {
 			for _, ip := range ips {
 				if a, ok := netip.AddrFromSlice(ip); ok && !a.IsLoopback() {
-					a = a.Unmap()
-					options.Inet4RouteExcludeAddress = append(options.Inet4RouteExcludeAddress, netip.PrefixFrom(a, a.BitLen()))
+					options.Inet4RouteExcludeAddress = appendExclude(options.Inet4RouteExcludeAddress, a.Unmap())
+				}
+			}
+		}
+	}
+
+	// 直连解析所用的上游 DNS 同样必须排除在 TUN 路由之外。
+	// 出站 socket 绑定物理网卡（IP_BOUND_IF），但路由查找仍受主路由表影响；
+	// 若这些地址被 0.0.0.0/1、128.0.0.0/1 覆盖而指向 utun，查询会超时，
+	// 表现为「直连域名解析失败」而走代理的站点却正常。
+	for _, server := range proxy.DirectDNSServers() {
+		if endpoint, err := netip.ParseAddrPort(server); err == nil {
+			ip := endpoint.Addr().Unmap()
+			if !ip.IsLoopback() {
+				options.Inet4RouteExcludeAddress = appendExclude(options.Inet4RouteExcludeAddress, ip)
+			}
+		}
+	}
+	if configured, err := profile.DNSUpstreamAddresses(prefix); err == nil {
+		for _, server := range configured {
+			if endpoint, err := netip.ParseAddrPort(server); err == nil {
+				ip := endpoint.Addr().Unmap()
+				if !ip.IsLoopback() && !prefix.Contains(ip) {
+					options.Inet4RouteExcludeAddress = appendExclude(options.Inet4RouteExcludeAddress, ip)
 				}
 			}
 		}
@@ -256,7 +280,27 @@ func (m *Manager) Start() (startErr error) {
 	m.cancel = cancel
 	m.stack = stack
 	m.device = device
+	// 监听默认出口切换，已经建立的 socket 维持原绑定，新连接随当前网卡走。
+	// 接管网卡或暂时无默认路由时保留最近一次绑定，避免出站重新进入 TUN。
+	var bindingMu sync.Mutex
+	refreshBinding := func(*control.Interface, int) {
+		bindingMu.Lock()
+		defer bindingMu.Unlock()
+		iface := interfaceMonitor.DefaultInterface()
+		if ctx.Err() != nil || iface == nil || iface.Name == name || iface.Name == "lo0" {
+			return
+		}
+		if err := m.dialer.SetBindInterface(iface.Name); err != nil {
+			m.logger.Warn("切换出站网卡失败: ", err)
+		}
+	}
+	bindingCallback := interfaceMonitor.RegisterCallback(refreshBinding)
+	refreshBinding(nil, 0)
 	m.cleanup = func() error {
+		interfaceMonitor.UnregisterCallback(bindingCallback)
+		// 等待已派发的旧回调完成，避免它覆盖下一轮启动设置的网卡。
+		bindingMu.Lock()
+		bindingMu.Unlock()
 		return errors.Join(interfaceMonitor.Close(), networkMonitor.Close())
 	}
 	m.running = true
@@ -265,10 +309,11 @@ func (m *Manager) Start() (startErr error) {
 
 	m.logger.Info("全局流量已接管，虚拟网卡: ", name)
 
-	// 接管系统 DNS。系统 DNS 通常指向路由器（192.168.x.1），而自动路由会排除
-	// 局域网段，DNS 查询不会进入 utun，Fake-IP 与域名分流就无法工作。
-	dnsAddr := hijackDNSAddress(prefix)
-	if backups, dnsErr := m.overrideDNS(dnsAddr.String()); dnsErr != nil {
+	// 接管系统 DNS 时写入真实可达的公网 :53 DNS，避免 macOS 绑定物理网卡的
+	// Scoped 查询因虚拟地址不可达而超时触发 Wi-Fi DNSFailureRecovery 断连；
+	// 普通查询仍经 utun 自动路由按目标端口 53 劫持并返回 Fake-IP。
+	dnsAddr := systemDNSAddress(profile, prefix, options.Inet4RouteExcludeAddress)
+	if backups, dnsErr := m.overrideDNS(dnsAddr); dnsErr != nil {
 		m.dnsBackups = backups
 		m.lastError = dnsErr.Error()
 		if stopErr := m.shutdownLocked(); stopErr != nil {
@@ -277,21 +322,86 @@ func (m *Manager) Start() (startErr error) {
 		return fmt.Errorf("DNS 接管失败，已取消接管: %w", dnsErr)
 	} else {
 		m.dnsBackups = backups
-		m.logger.Info("系统 DNS 已接管 → ", dnsAddr.String())
+		m.logger.Info("系统 DNS 已接管 → ", dnsAddr)
 	}
 
 	return nil
 }
 
-// hijackDNSAddress 返回作为 DNS 入口的地址。
+// defaultSystemDNS 在配置和内置上游均不可作为系统 DNS 时兜底使用。
+const defaultSystemDNS = "223.5.5.5"
+
+var nonPublicIPv4Prefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // 本网络未指定地址
+	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT 共享地址空间
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF 协议保留
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // 基准测试 / 默认 Fake-IP 网段
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // 保留地址
+}
+
+// systemDNSAddress 选择写入物理网卡系统 DNS 的公网 IPv4 地址。
 //
-// 不能与 TUN 接口地址相同（网段首地址）：客户端查询该地址时，
-// 源地址由路由决定，也会是网段首地址，写回响应时 FindRoute 的
-// local 与 remote 相同，路由自环导致响应发不出去。
-// 这里取网段倒数第二个地址，地址池会明确跳过该预留地址。
-// param prefix 为合法 IPv4 Fake-IP 网段；返回 DNS 地址，无效网段返回无效地址。
-func hijackDNSAddress(prefix netip.Prefix) netip.Addr {
-	return fakeip.DNSAddress(prefix)
+// 仅在物理网卡不可达的 Fake-IP 地址（如 198.19.255.254）会令 macOS 绑定物理网卡的
+// Scoped 查询持续超时并触发 Wi-Fi 断线重连；选取公网 :53 DNS 后，普通查询继续进入
+// utun 被 :53 劫持返回 Fake-IP，Scoped 查询则直达公网 DNS 毫秒级返回。
+// param profile 为当前规则配置，prefix 为 Fake-IP 网段，excluded 为被全局路由排除的网段。
+// 返回可写入 networksetup -setdnsservers 的公网 IPv4 字符串。
+// appendExclude 追加一条 /32 排除路由，已存在则跳过
+func appendExclude(list []netip.Prefix, addr netip.Addr) []netip.Prefix {
+	candidate := netip.PrefixFrom(addr, addr.BitLen())
+	for _, existing := range list {
+		if existing == candidate {
+			return list
+		}
+	}
+	return append(list, candidate)
+}
+
+func systemDNSAddress(profile *config.Profile, prefix netip.Prefix, excluded []netip.Prefix) string {
+	var candidates []string
+	if profile != nil {
+		if configured, err := profile.DNSUpstreamAddresses(prefix); err == nil {
+			candidates = append(candidates, configured...)
+		}
+	}
+	candidates = append(candidates, proxy.DirectDNSServers()...)
+	for _, server := range candidates {
+		endpoint, err := netip.ParseAddrPort(server)
+		if err != nil || endpoint.Port() != 53 {
+			continue
+		}
+		ip := endpoint.Addr().Unmap()
+		if !isPublicRoutableIPv4(ip) || prefix.Contains(ip) || prefixContainsAddr(excluded, ip) {
+			continue
+		}
+		return ip.String()
+	}
+	return defaultSystemDNS
+}
+
+func isPublicRoutableIPv4(ip netip.Addr) bool {
+	if !ip.Is4() || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return false
+	}
+	for _, p := range nonPublicIPv4Prefixes {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func prefixContainsAddr(prefixes []netip.Prefix, ip netip.Addr) bool {
+	for _, p := range prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // Stop 停止接管并恢复系统路由。
@@ -448,19 +558,44 @@ func (m *Manager) resumeLocked() error {
 	if len(m.dnsBackups) > 0 {
 		return fmt.Errorf("DNS 回滚尚未完成，请先退出并恢复网络")
 	}
+	var profile *config.Profile
+	if m.profile != nil {
+		profile = m.profile()
+		if err := m.configureDNS(profile, m.options.Inet4Address[0]); err != nil {
+			return err
+		}
+	}
 	if err := m.routes.resume(); err != nil {
 		rollback := m.routes.pause()
 		return errors.Join(err, rollback)
 	}
 	m.handler.SetBypass(false)
-	backups, err := m.overrideDNS(hijackDNSAddress(m.options.Inet4Address[0]).String())
+	backups, err := m.overrideDNS(systemDNSAddress(profile, m.options.Inet4Address[0], m.options.Inet4RouteExcludeAddress))
 	m.dnsBackups = backups
 	if err != nil {
+		if len(backups) > 0 {
+			// 仍有服务可能指向虚拟 DNS。保留全局路由与 DNS 处理，允许 Stop 重试恢复。
+			m.compatibility = false
+			m.running = true
+			return err
+		}
 		m.handler.SetBypass(true)
 		return errors.Join(err, m.routes.pause())
 	}
 	m.compatibility = false
 	m.running = true
 	m.lastError = ""
+	return nil
+}
+
+// configureDNS 校验并装载此次接管的独立 DNS 上游。
+// @param profile 为规则配置，prefix 是实际使用的 Fake-IP 网段。
+// @return 无效配置返回错误，调用方在修改系统 DNS 与路由前退出。
+func (m *Manager) configureDNS(profile *config.Profile, prefix netip.Prefix) error {
+	servers, err := profile.DNSUpstreamAddresses(prefix)
+	if err != nil {
+		return err
+	}
+	m.dialer.SetDNSUpstreams(servers)
 	return nil
 }

@@ -21,11 +21,13 @@ type Context struct {
 	IsUDP       bool
 }
 
-// Match 描述匹配结果
+// Match 保存首条匹配规则、决策使用的配置快照与可用于直连的已解析地址。
 type Match struct {
-	Rule   config.Rule
-	Action config.RuleAction
-	Found  bool
+	Rule        config.Rule
+	Action      config.RuleAction
+	Found       bool
+	Profile     *config.Profile
+	ResolvedIPs []netip.Addr
 }
 
 // Engine 持有不可变配置快照并提供首个命中的规则决策，不执行网络写入。
@@ -78,8 +80,9 @@ func (e *Engine) EvaluateWithIPLookup(ctx Context, lookup func() ([]netip.Addr, 
 		if !r.Enabled || (len(r.Applications) > 0 && !matchApplications(r.Applications, ctx)) || (len(r.Ports) > 0 && !matchPorts(r.Ports, ctx.Port)) {
 			continue
 		}
+		selectedIPs := realIPs
 		if len(r.Targets) > 0 && !matchTargets(r.Targets, ctx) {
-			if lookup == nil || !targetsNeedIP(r.Targets) {
+			if lookup == nil || (r.Action.Type == config.ActionDirect && r.LiteralIPOnly) || !targetsNeedIP(r.Targets) {
 				continue
 			}
 			if !resolved {
@@ -90,22 +93,22 @@ func (e *Engine) EvaluateWithIPLookup(ctx Context, lookup func() ([]netip.Addr, 
 				}
 				resolved = true
 			}
-			matched := false
+			// IP 规则决定直连时，仅拨符合该规则的地址，避免重新查询后拨到规则外的地址。
+			selectedIPs = nil
 			for _, ip := range realIPs {
 				realContext := ctx
 				realContext.IP = ip
 				if matchTargets(r.Targets, realContext) {
-					matched = true
-					break
+					selectedIPs = append(selectedIPs, ip)
 				}
 			}
-			if !matched {
+			if len(selectedIPs) == 0 {
 				continue
 			}
 		}
-		return Match{Rule: r, Action: r.Action, Found: true}, nil
+		return Match{Rule: r, Action: r.Action, Found: true, Profile: profile, ResolvedIPs: selectedIPs}, nil
 	}
-	return Match{Action: config.RuleAction{Type: config.ActionDirect}}, nil
+	return Match{Action: config.RuleAction{Type: config.ActionDirect}, Profile: profile, ResolvedIPs: realIPs}, nil
 }
 
 // targetsNeedIP 判断目标条件是否包含地址、CIDR 或 IPv4 通配符。

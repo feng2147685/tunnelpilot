@@ -149,12 +149,14 @@ func (h *Handler) addTraffic(id uint64, sent, recv uint64) {
 
 // decision 保存单个会话的路由结果，依赖规则动作与进程身份，不直接修改系统状态。
 type decision struct {
-	target  string
-	action  config.RuleAction
-	rule    string
-	domain  string
-	ident   proc.Identity
-	blocked bool
+	target      string
+	action      config.RuleAction
+	rule        string
+	domain      string
+	ident       proc.Identity
+	blocked     bool
+	profile     *config.Profile
+	resolvedIPs []netip.Addr
 }
 
 // decide 根据实际进程、原始域名、真实地址和端口选择路由。
@@ -217,12 +219,14 @@ func (h *Handler) decide(flowCtx context.Context, isUDP bool, source, destinatio
 	}
 
 	return decision{
-		target:  net.JoinHostPort(targetHost, fmt.Sprint(port)),
-		action:  m.Action,
-		rule:    m.Rule.Name,
-		domain:  domain,
-		ident:   ident,
-		blocked: m.Found && m.Action.Type == config.ActionBlock,
+		target:      net.JoinHostPort(targetHost, fmt.Sprint(port)),
+		action:      m.Action,
+		rule:        m.Rule.Name,
+		domain:      domain,
+		ident:       ident,
+		blocked:     m.Found && m.Action.Type == config.ActionBlock,
+		profile:     m.Profile,
+		resolvedIPs: m.ResolvedIPs,
 	}
 }
 
@@ -307,7 +311,7 @@ func (h *Handler) handleTCP(ctx context.Context, conn net.Conn, rec *Record, sou
 		return
 	}
 	d := h.decide(ctx, false, source, destination, destination.Port)
-	profile := h.rules.Profile()
+	profile := d.profile
 
 	h.update(rec.ID, func(r *Record) {
 		r.Process = d.ident.Name
@@ -326,7 +330,7 @@ func (h *Handler) handleTCP(ctx context.Context, conn net.Conn, rec *Record, sou
 	}
 
 	start := time.Now()
-	remote, err := h.dialer.Dial(ctx, d.action, profile, d.target)
+	remote, err := h.dialer.Dial(ctx, d.action, profile, d.target, d.resolvedIPs...)
 	if err != nil {
 		h.update(rec.ID, func(r *Record) { r.Status = "failed" })
 		conn.Close()
@@ -386,7 +390,7 @@ func (h *Handler) handleTCP(ctx context.Context, conn net.Conn, rec *Record, sou
 func (h *Handler) handleUDP(ctx context.Context, conn N.PacketConn, rec *Record, source, destination M.Socksaddr) {
 	defer conn.Close()
 	d := h.decide(ctx, true, source, destination, destination.Port)
-	profile := h.rules.Profile()
+	profile := d.profile
 	h.update(rec.ID, func(r *Record) {
 		r.Process, r.PID, r.ProcessPath = d.ident.Name, d.ident.PID, d.ident.Path
 		r.RealDomain, r.Rule = d.domain, withDefault(d.rule, "Default")
@@ -399,7 +403,7 @@ func (h *Handler) handleUDP(ctx context.Context, conn N.PacketConn, rec *Record,
 
 	switch d.action.Type {
 	case config.ActionDirect:
-		h.relayUDPDirect(ctx, conn, rec, destination, d.target)
+		h.relayUDPDirect(ctx, conn, rec, destination, d.target, d.resolvedIPs...)
 	case config.ActionProxy:
 		server, ok := profile.ServerByID(d.action.ProxyID)
 		if !ok || !proxy.SupportsUDP(server) {
@@ -438,10 +442,10 @@ func (h *Handler) relayUDPViaProxy(ctx context.Context, conn N.PacketConn, rec *
 		relay.ReadPayload, relay.SetDeadline, relay.Close)
 }
 
-// relayUDPDirect 将 Fake-IP 还原出的域名交给独立 resolver，禁止把假地址拨回 TUN。
-// param ctx/conn/rec 为会话上下文，destination 为回包源，target 为真实拨号目标；建连失败记入监控。
-func (h *Handler) relayUDPDirect(ctx context.Context, conn N.PacketConn, rec *Record, destination M.Socksaddr, target string) {
-	remote, err := h.dialer.DialUDP(ctx, target)
+// relayUDPDirect 使用规则选定的真实地址，或将还原出的域名交给独立 resolver。
+// param ctx/conn/rec 为会话上下文，destination 为回包源，target/ips 为拨号目标；失败记入监控。
+func (h *Handler) relayUDPDirect(ctx context.Context, conn N.PacketConn, rec *Record, destination M.Socksaddr, target string, ips ...netip.Addr) {
+	remote, err := h.dialer.DialUDP(ctx, target, ips...)
 	if err != nil {
 		h.udpFailure(rec.ID, err)
 		return
