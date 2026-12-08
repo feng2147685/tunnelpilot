@@ -438,6 +438,10 @@ func installTrayAgent(exeDir string) error {
 	_ = exec.Command("chown", "-R", user+":staff", appBundle).Run()
 	_ = exec.Command("chown", user+":staff", plistFile).Run()
 	_ = exec.Command("su", user, "-c", "launchctl unload -w "+plistFile).Run()
+	// launchctl unload 只移除 job，不保证结束已在运行的进程；
+	// 残留实例会和新建的实例并存，表现为菜单栏出现两个相同图标。
+	_ = exec.Command("pkill", "-f", trayExe).Run()
+	time.Sleep(300 * time.Millisecond)
 	if out, err := exec.Command("su", user, "-c", "launchctl load -w "+plistFile).CombinedOutput(); err != nil {
 		return fmt.Errorf("加载登录项失败: %v %s", err, string(out))
 	}
