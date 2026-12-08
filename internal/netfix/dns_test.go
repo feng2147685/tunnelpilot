@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeDNS 模拟系统命令，所有验证仅作用于测试临时目录。
@@ -16,6 +17,50 @@ type fakeDNS struct {
 	state    map[string][]string
 	failSet  string
 	failRead bool
+}
+
+// TestRecoveryAfterRebootPreservesManualDNS 验证只恢复上次开机残留的接管地址。
+func TestRecoveryAfterRebootPreservesManualDNS(t *testing.T) {
+	for _, tc := range []struct {
+		name, recorded string
+	}{
+		{name: "旧版虚拟 DNS"},
+		{name: "新版记录接管地址", recorded: "114.114.114.114"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeDNS(t)
+			const legacyDNS = "198.19.255.254" // 旧版默认 Fake-IP 网段的 DNS 接管地址。
+			applied := tc.recorded
+			if applied == "" {
+				applied = legacyDNS
+			}
+			f.state["Wi-Fi"] = []string{applied}
+			f.state["USB LAN"] = []string{"223.5.5.5"}
+			backups := []DNSBackup{
+				{Service: "Wi-Fi", Servers: []string{"192.0.2.53"}, Managed: tc.recorded},
+				{Service: "USB LAN", Managed: tc.recorded},
+			}
+			if err := f.settings.save(backups); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(f.settings.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := f.settings.recoverAfterBoot(info.ModTime().Add(-time.Second), legacyDNS); n != 0 || err != nil {
+				t.Fatalf("不应恢复本次开机的备份: %d, %v", n, err)
+			}
+			if n, err := f.settings.recoverAfterBoot(info.ModTime().Add(time.Second), legacyDNS); n != 1 || err != nil {
+				t.Fatalf("仅 Wi-Fi 应恢复: %d, %v", n, err)
+			}
+			if f.state["Wi-Fi"][0] != "192.0.2.53" || f.state["USB LAN"][0] != "223.5.5.5" {
+				t.Fatal("原 DNS 未恢复，或手动设置被覆盖")
+			}
+			if _, err := os.Stat(f.settings.path); !os.IsNotExist(err) {
+				t.Fatal("成功恢复后应清除恢复日志")
+			}
+		})
+	}
 }
 
 // newFakeDNS 构建可注入读写故障的 DNS 环境；param t 为测试；返回隔离操作器。

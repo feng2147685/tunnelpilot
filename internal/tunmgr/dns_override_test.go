@@ -14,62 +14,8 @@ import (
 	"tunnelpilot/internal/tunengine"
 )
 
-func TestSystemDNSAddressSelection(t *testing.T) {
-	defaultPrefix := netip.MustParsePrefix("198.18.0.0/15")
-
-	t.Run("nil profile falls back to public direct DNS", func(t *testing.T) {
-		got := systemDNSAddress(nil, defaultPrefix, nil)
-		if got != "223.5.5.5" {
-			t.Fatalf("got %q, want 223.5.5.5", got)
-		}
-	})
-
-	t.Run("default empty profile uses public DNS instead of fake-ip", func(t *testing.T) {
-		profile := config.DefaultProfile()
-		got := systemDNSAddress(profile, defaultPrefix, nil)
-		if got != "223.5.5.5" {
-			t.Fatalf("got %q, want 223.5.5.5", got)
-		}
-	})
-
-	t.Run("custom public upstream on port 53 is preferred", func(t *testing.T) {
-		profile := config.DefaultProfile()
-		profile.Options.DNSUpstreams = []string{"1.1.1.1", "9.9.9.9:53"}
-		got := systemDNSAddress(profile, defaultPrefix, nil)
-		if got != "1.1.1.1" {
-			t.Fatalf("got %q, want 1.1.1.1", got)
-		}
-	})
-
-	t.Run("skips private, cgnat, ipv6, fakeip, non-53, and route-excluded addresses", func(t *testing.T) {
-		customPrefix := netip.MustParsePrefix("198.20.0.0/16")
-		profile := config.DefaultProfile()
-		profile.FakeIPPrefix = customPrefix.String()
-		profile.Options.DNSUpstreams = []string{
-			"192.168.1.1:53",
-			"1.1.1.1:5353",
-		}
-		excluded := []netip.Prefix{netip.MustParsePrefix("223.5.5.5/32")}
-		got := systemDNSAddress(profile, customPrefix, excluded)
-		if got != "119.29.29.29" {
-			t.Fatalf("got %q, want 119.29.29.29 when primary excluded", got)
-		}
-
-		profile.Options.DNSUpstreams = []string{"100.64.0.1", "2001:4860:4860::8888"}
-		got = systemDNSAddress(profile, customPrefix, nil)
-		if got != "223.5.5.5" {
-			t.Fatalf("got %q, want 223.5.5.5", got)
-		}
-
-		profile.Options.DNSUpstreams = []string{"198.20.0.5:53"}
-		got = systemDNSAddress(profile, customPrefix, nil)
-		if got != "223.5.5.5" {
-			t.Fatalf("got %q, want 223.5.5.5 when custom fakeip overlaps", got)
-		}
-	})
-}
-
-func TestResumeLockedOverridesWithPublicDNS(t *testing.T) {
+// TestResumeLockedOverridesWithVirtualDNS 验证再次接管时仍选择未排除的系统 DNS。
+func TestResumeLockedOverridesWithVirtualDNS(t *testing.T) {
 	profile := config.DefaultProfile()
 	dialer := proxy.New()
 	handler := tunengine.NewHandler(nil, rule.New(profile), dialer, nil, nil)
@@ -100,8 +46,8 @@ func TestResumeLockedOverridesWithPublicDNS(t *testing.T) {
 	if err := m.Start(); err != nil {
 		t.Fatalf("Start (resumeLocked): %v", err)
 	}
-	if gotDNS != "119.29.29.29" {
-		t.Fatalf("overrideDNS received %q, want 119.29.29.29", gotDNS)
+	if gotDNS != "198.19.255.254" {
+		t.Fatalf("overrideDNS received %q, want 198.19.255.254", gotDNS)
 	}
 
 	if err := m.Stop(); err != nil {
@@ -112,7 +58,38 @@ func TestResumeLockedOverridesWithPublicDNS(t *testing.T) {
 	if err := m.Start(); err != nil {
 		t.Fatalf("Start with nil profile: %v", err)
 	}
-	if gotDNS != "223.5.5.5" {
-		t.Fatalf("overrideDNS with nil profile received %q, want 223.5.5.5", gotDNS)
+	if gotDNS != "198.19.255.254" {
+		t.Fatalf("overrideDNS with nil profile received %q, want 198.19.255.254", gotDNS)
+	}
+}
+
+// TestSystemDNSRouteWithDefaultUpstreamExclusions 验证系统入口经过真实的 sing-tun 路由计算仍会进入 TUN。
+func TestSystemDNSRouteWithDefaultUpstreamExclusions(t *testing.T) {
+	profile := config.DefaultProfile()
+	prefix := profile.FakeIPPrefixValue()
+	options := tun.Options{Inet4Address: []netip.Prefix{prefix}, AutoRoute: true}
+	for _, upstream := range proxy.DirectDNSServers() {
+		options.Inet4RouteExcludeAddress = appendExclude(options.Inet4RouteExcludeAddress, netip.MustParseAddrPort(upstream).Addr())
+	}
+	entry, err := systemDNSAddress(prefix, options.Inet4RouteExcludeAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := options.BuildAutoRouteRanges(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !prefixContainsAddr(routes, netip.MustParseAddr(entry)) {
+		t.Fatalf("系统 DNS %s 不在 TUN 路由内，域名规则会绕过", entry)
+	}
+	for _, upstream := range proxy.DirectDNSServers() {
+		if prefixContainsAddr(routes, netip.MustParseAddrPort(upstream).Addr()) {
+			t.Fatalf("独立上游 %s 被错误送回 TUN", upstream)
+		}
+	}
+
+	options.Inet4RouteExcludeAddress = appendExclude(options.Inet4RouteExcludeAddress, netip.MustParseAddr(entry))
+	if _, err := systemDNSAddress(prefix, options.Inet4RouteExcludeAddress); err == nil {
+		t.Fatal("不得将已经排除的虚拟 DNS 写入系统")
 	}
 }

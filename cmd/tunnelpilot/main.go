@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -122,21 +123,40 @@ func main() {
 		TUN:        tunController,
 	})
 
+	// 先占用管理端口，避免重复进程在监听失败后仍然改写系统 DNS。
+	addr := fmt.Sprintf("127.0.0.1:%d", profile.ListenPort)
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		logger.Error("管理界面启动失败: ", err)
+		return
+	}
+	defer listener.Close()
+	httpServer := &http.Server{Handler: apiServer.Handler()}
+	defer httpServer.Close()
+	exitSignals := make(chan os.Signal, 1)
+	signal.Notify(exitSignals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(exitSignals)
 	go func() {
-		addr := fmt.Sprintf("127.0.0.1:%d", profile.ListenPort)
 		logger.Info("管理界面已启动: http://", addr)
-		if err := http.ListenAndServe(addr, apiServer.Handler()); err != nil {
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("管理界面启动失败: ", err)
 		}
 	}()
 
 	if tunManager != nil && !*noTun {
-		if err = tunManager.Start(); err != nil {
+		if err = startTunnel(tunManager, *daemon, profile, logger); err != nil {
 			logger.Error("接管流量失败: ", err)
 			if *daemon {
 				logger.Error("常驻模式下接管失败，5 秒后重试")
-				time.Sleep(5 * time.Second)
-				if err = tunManager.Start(); err != nil {
+				select {
+				case <-exitSignals:
+					if err = tunManager.Close(); err != nil {
+						logger.Error("退出时清理失败: ", err)
+					}
+					return
+				case <-time.After(5 * time.Second):
+				}
+				if err = startTunnel(tunManager, true, profile, logger); err != nil {
 					logger.Error("重试仍失败: ", err)
 				}
 			} else {
@@ -151,13 +171,30 @@ func main() {
 		logger.Info("常驻模式已就绪")
 	}
 
-	waitSignal()
+	<-exitSignals
 
 	if tunManager != nil {
 		if err = tunManager.Close(); err != nil {
 			logger.Error("退出时清理失败: ", err)
 		}
 	}
+}
+
+// startTunnel 在常驻服务启动时先检查前一次开机的 DNS 残留，再尝试接管。
+// param manager、daemon、profile 和 logger 分别提供接管、运行模式、当前配置和日志。
+// 返回恢复或启动错误；恢复失败时保留备份。
+func startTunnel(manager *tunmgr.Manager, daemon bool, profile *config.Profile, logger *logx.Logger) error {
+	if daemon && netfix.HasDNSBackup() {
+		legacyAddress := fakeip.DNSAddress(profile.FakeIPPrefixValue())
+		n, err := netfix.RestoreDNSAfterReboot(legacyAddress.String())
+		if err != nil {
+			return fmt.Errorf("重启后恢复 DNS 失败: %w", err)
+		}
+		if n > 0 {
+			logger.Info("已恢复上次开机残留的 DNS 服务数: ", n)
+		}
+	}
+	return manager.Start()
 }
 
 // ---------------------------------------------------------------------------
@@ -497,12 +534,6 @@ func copyFile(src, dst string, perm os.FileMode) error {
 		return err
 	}
 	return out.Chmod(perm)
-}
-
-func waitSignal() {
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
 }
 
 // defaultConfigPath root 与界面共用系统路径，避免两边读到不同配置

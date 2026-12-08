@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing/common/control"
 
 	"tunnelpilot/internal/config"
+	"tunnelpilot/internal/fakeip"
 	"tunnelpilot/internal/logx"
 	"tunnelpilot/internal/netfix"
 	"tunnelpilot/internal/proxy"
@@ -207,6 +208,12 @@ func (m *Manager) Start() (startErr error) {
 		}
 	}
 
+	dnsAddr, err := systemDNSAddress(prefix, options.Inet4RouteExcludeAddress)
+	if err != nil {
+		closeOnFailure("默认网卡监听", interfaceMonitor.Close)
+		closeOnFailure("网络变化监听", networkMonitor.Close)
+		return err
+	}
 	device, err := tun.New(options)
 	if err != nil {
 		closeOnFailure("默认网卡监听", interfaceMonitor.Close)
@@ -309,10 +316,7 @@ func (m *Manager) Start() (startErr error) {
 
 	m.logger.Info("全局流量已接管，虚拟网卡: ", name)
 
-	// 接管系统 DNS 时写入真实可达的公网 :53 DNS，避免 macOS 绑定物理网卡的
-	// Scoped 查询因虚拟地址不可达而超时触发 Wi-Fi DNSFailureRecovery 断连；
-	// 普通查询仍经 utun 自动路由按目标端口 53 劫持并返回 Fake-IP。
-	dnsAddr := systemDNSAddress(profile, prefix, options.Inet4RouteExcludeAddress)
+	// 系统查询走 Fake-IP 网段内的虚拟 DNS，直连拨号使用物理网卡上的独立上游。
 	if backups, dnsErr := m.overrideDNS(dnsAddr); dnsErr != nil {
 		m.dnsBackups = backups
 		m.lastError = dnsErr.Error()
@@ -328,28 +332,7 @@ func (m *Manager) Start() (startErr error) {
 	return nil
 }
 
-// defaultSystemDNS 在配置和内置上游均不可作为系统 DNS 时兜底使用。
-const defaultSystemDNS = "223.5.5.5"
-
-var nonPublicIPv4Prefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),       // 本网络未指定地址
-	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT 共享地址空间
-	netip.MustParsePrefix("192.0.0.0/24"),    // IETF 协议保留
-	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
-	netip.MustParsePrefix("198.18.0.0/15"),   // 基准测试 / 默认 Fake-IP 网段
-	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
-	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
-	netip.MustParsePrefix("240.0.0.0/4"),     // 保留地址
-}
-
-// systemDNSAddress 选择写入物理网卡系统 DNS 的公网 IPv4 地址。
-//
-// 仅在物理网卡不可达的 Fake-IP 地址（如 198.19.255.254）会令 macOS 绑定物理网卡的
-// Scoped 查询持续超时并触发 Wi-Fi 断线重连；选取公网 :53 DNS 后，普通查询继续进入
-// utun 被 :53 劫持返回 Fake-IP，Scoped 查询则直达公网 DNS 毫秒级返回。
-// param profile 为当前规则配置，prefix 为 Fake-IP 网段，excluded 为被全局路由排除的网段。
-// 返回可写入 networksetup -setdnsservers 的公网 IPv4 字符串。
-// appendExclude 追加一条 /32 排除路由，已存在则跳过
+// appendExclude 追加出站地址的单主机排除路由，已有相同前缀则复用原列表。
 func appendExclude(list []netip.Prefix, addr netip.Addr) []netip.Prefix {
 	candidate := netip.PrefixFrom(addr, addr.BitLen())
 	for _, existing := range list {
@@ -360,41 +343,17 @@ func appendExclude(list []netip.Prefix, addr netip.Addr) []netip.Prefix {
 	return append(list, candidate)
 }
 
-func systemDNSAddress(profile *config.Profile, prefix netip.Prefix, excluded []netip.Prefix) string {
-	var candidates []string
-	if profile != nil {
-		if configured, err := profile.DNSUpstreamAddresses(prefix); err == nil {
-			candidates = append(candidates, configured...)
-		}
+// systemDNSAddress 返回 Fake-IP 网段内的专用 DNS 入口。
+// param prefix 为 Fake-IP 网段，excluded 为直出路由；地址被排除或无效时拒绝接管。
+func systemDNSAddress(prefix netip.Prefix, excluded []netip.Prefix) (string, error) {
+	ip := fakeip.DNSAddress(prefix)
+	if !ip.IsValid() || prefixContainsAddr(excluded, ip) {
+		return "", errors.New("系统 DNS 入口无效或被路由排除，已取消接管")
 	}
-	candidates = append(candidates, proxy.DirectDNSServers()...)
-	for _, server := range candidates {
-		endpoint, err := netip.ParseAddrPort(server)
-		if err != nil || endpoint.Port() != 53 {
-			continue
-		}
-		ip := endpoint.Addr().Unmap()
-		if !isPublicRoutableIPv4(ip) || prefix.Contains(ip) || prefixContainsAddr(excluded, ip) {
-			continue
-		}
-		return ip.String()
-	}
-	return defaultSystemDNS
+	return ip.String(), nil
 }
 
-func isPublicRoutableIPv4(ip netip.Addr) bool {
-	if !ip.Is4() || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
-		return false
-	}
-	for _, p := range nonPublicIPv4Prefixes {
-		if p.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
-
+// prefixContainsAddr 检查地址是否落入指定网段列表。
 func prefixContainsAddr(prefixes []netip.Prefix, ip netip.Addr) bool {
 	for _, p := range prefixes {
 		if p.Contains(ip) {
@@ -558,19 +517,21 @@ func (m *Manager) resumeLocked() error {
 	if len(m.dnsBackups) > 0 {
 		return fmt.Errorf("DNS 回滚尚未完成，请先退出并恢复网络")
 	}
-	var profile *config.Profile
 	if m.profile != nil {
-		profile = m.profile()
-		if err := m.configureDNS(profile, m.options.Inet4Address[0]); err != nil {
+		if err := m.configureDNS(m.profile(), m.options.Inet4Address[0]); err != nil {
 			return err
 		}
+	}
+	dnsAddr, err := systemDNSAddress(m.options.Inet4Address[0], m.options.Inet4RouteExcludeAddress)
+	if err != nil {
+		return err
 	}
 	if err := m.routes.resume(); err != nil {
 		rollback := m.routes.pause()
 		return errors.Join(err, rollback)
 	}
 	m.handler.SetBypass(false)
-	backups, err := m.overrideDNS(systemDNSAddress(profile, m.options.Inet4Address[0], m.options.Inet4RouteExcludeAddress))
+	backups, err := m.overrideDNS(dnsAddr)
 	m.dnsBackups = backups
 	if err != nil {
 		if len(backups) > 0 {

@@ -10,12 +10,16 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // DNSBackup 保存网络服务接管前的静态 DNS；空列表表示恢复 DHCP 自动获取。
 type DNSBackup struct {
 	Service string   `json:"service"`
 	Servers []string `json:"servers"`
+	Managed string   `json:"managed,omitempty"` // 接管时实际写入的地址，重启恢复用它识别仍由本程序管理的 DNS。
 }
 
 // dnsBackupPath 是异常退出后 restore 命令读取的恢复日志位置。
@@ -111,7 +115,7 @@ func (d dnsSettings) override(addr string) ([]DNSBackup, error) {
 		if err != nil {
 			return nil, err
 		}
-		backups = append(backups, DNSBackup{Service: service, Servers: servers})
+		backups = append(backups, DNSBackup{Service: service, Servers: servers, Managed: addr})
 	}
 	if err := d.save(backups); err != nil {
 		return nil, fmt.Errorf("DNS 原配置备份失败，未修改系统；若有残留请先 restore: %w", err)
@@ -190,34 +194,94 @@ func RestoreDNSFromBackup() (int, error) {
 	dnsMu.Lock()
 	defer dnsMu.Unlock()
 	d := systemDNS()
-	data, err := os.ReadFile(d.path)
-	if os.IsNotExist(err) {
-		return 0, nil
-	}
-	if err != nil {
+	backups, err := d.readBackups()
+	if err != nil || len(backups) == 0 {
 		return 0, err
-	}
-	var backups []DNSBackup
-	if err := json.Unmarshal(data, &backups); err != nil {
-		return 0, err
-	}
-	if len(backups) == 0 {
-		return 0, errors.New("DNS 恢复日志为空，已保留文件，请检查原配置")
-	}
-	for _, backup := range backups {
-		if strings.TrimSpace(backup.Service) == "" {
-			return 0, errors.New("DNS 恢复日志缺少服务名")
-		}
-		for _, server := range backup.Servers {
-			if net.ParseIP(server) == nil {
-				return 0, errors.New("DNS 恢复日志包含无效地址")
-			}
-		}
 	}
 	if err := d.restore(backups); err != nil {
 		return 0, err
 	}
 	return len(backups), nil
+}
+
+// RestoreDNSAfterReboot 恢复上一次系统启动残留的 DNS。
+// param legacyAddress 为旧版虚拟 DNS；返回实际恢复的服务数，失败则保留备份。
+func RestoreDNSAfterReboot(legacyAddress string) (int, error) {
+	dnsMu.Lock()
+	defer dnsMu.Unlock()
+	boot, err := unix.SysctlTimeval("kern.boottime")
+	if err != nil {
+		return 0, fmt.Errorf("读取系统启动时间失败: %w", err)
+	}
+	return systemDNS().recoverAfterBoot(time.Unix(boot.Sec, int64(boot.Usec)*1000), legacyAddress)
+}
+
+// recoverAfterBoot 只处理重启前的备份，且只恢复仍指向接管地址的服务。
+// param boot 为本次开机时间，legacyAddress 为旧版接管地址；返回恢复数量或错误。
+func (d dnsSettings) recoverAfterBoot(boot time.Time, legacyAddress string) (int, error) {
+	info, err := os.Stat(d.path)
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil || !info.ModTime().Before(boot) {
+		return 0, err
+	}
+	backups, err := d.readBackups()
+	if err != nil || len(backups) == 0 {
+		return 0, err
+	}
+	pending := make([]DNSBackup, 0, len(backups))
+	for _, backup := range backups {
+		owned := backup.Managed
+		if owned == "" {
+			// 旧备份未记录接管地址，只自动恢复可明确识别的虚拟 DNS。
+			owned = legacyAddress
+		}
+		servers, err := d.servers(backup.Service)
+		if err != nil {
+			return 0, err
+		}
+		if len(servers) == 1 && owned != "" && net.ParseIP(servers[0]).Equal(net.ParseIP(owned)) {
+			pending = append(pending, backup)
+		}
+	}
+	if err := d.restore(pending); err != nil {
+		return 0, err
+	}
+	return len(pending), nil
+}
+
+// readBackups 读取并校验恢复日志，未知或损坏的内容保留给人工处理。
+// param 无；返回备份记录，文件不存在时返回空列表。
+func (d dnsSettings) readBackups() ([]DNSBackup, error) {
+	data, err := os.ReadFile(d.path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var backups []DNSBackup
+	if err := json.Unmarshal(data, &backups); err != nil {
+		return nil, err
+	}
+	if len(backups) == 0 {
+		return nil, errors.New("DNS 恢复日志为空，已保留文件，请检查原配置")
+	}
+	for _, backup := range backups {
+		if strings.TrimSpace(backup.Service) == "" {
+			return nil, errors.New("DNS 恢复日志缺少服务名")
+		}
+		if backup.Managed != "" && net.ParseIP(backup.Managed) == nil {
+			return nil, errors.New("DNS 恢复日志包含无效接管地址")
+		}
+		for _, server := range backup.Servers {
+			if net.ParseIP(server) == nil {
+				return nil, errors.New("DNS 恢复日志包含无效地址")
+			}
+		}
+	}
+	return backups, nil
 }
 
 // HasDNSBackup 检查是否存在恢复日志；param 无；返回存在状态，读取权限错误也视为待恢复，避免覆盖。
